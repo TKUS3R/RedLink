@@ -1,0 +1,6 @@
+com\redlink\common\api\ApiError.class
+com\redlink\RedLinkApplication.class
+com\redlink\common\api\GlobalExceptionHandler.class
+com\redlink\health\HealthController.class
+com\redlink\config\OpenApiConfig.class
+com\redlink\common\jpa\BaseEntity.class
