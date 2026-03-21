@@ -1,0 +1,226 @@
+const _ = require("lodash");
+const AnticiposUtils = require("AnticiposUtils");
+const utils = require("Utils");
+const ENV = AnticiposUtils.getEnvironment(false); //true);//
+const currentDate = new Date();
+const currentYear = currentDate.getFullYear();
+const userId = user.get("userId"); //"30037575";//
+const email = user.get("email") || context.userData.EMAIL;
+
+const emailsToSend = "botmaker_proc@nasdaq-meli.opsgenie.net";
+const traceback_error = "RG_RG_Anticipo_Sueldo_Anticipos - Get Anticipos_main";
+
+const authenticate = () => {
+  const token = AnticiposUtils.loadToken();
+  if (token) return Promise.resolve(token);
+  // else
+  return AnticiposUtils.generateToken(ENV).then(({ access_token, expires_in }) => {
+    AnticiposUtils.saveToken(access_token, expires_in);
+    return access_token;
+  });
+};
+
+const getAnticipos = (authorization) => {
+  const yearToSearch = currentYear - 1;
+  const aYearAgo = moment().subtract(1, "years").format("YYYY-MM-DD");
+  const urlData = ["AR", "MX"].includes(context.userData.country)
+    ? `/http/BOT_getAnticiposMELI?externalCode=${userId}&fechaSolicitud=${aYearAgo}T00:00:00`
+    : `/http/BOT_getAnticiposMELI?externalCode=${userId}&fechaSolicitud=${yearToSearch}-08-01T00:00:00`;
+  return rp({
+    uri: ENV.baseURL + urlData,
+    method: "GET",
+    headers: {
+      Authorization: authorization,
+    },
+    json: true,
+  }).catch((err) => {
+    bmconsole.log(`[Anticipos - Get Anticipos] - email: ${email} - getAnticipos -  [error] ${err}`);
+    user.set("error", `[Anticipos - Get Anticipos] [getAnticipos] ${err}`);
+    user.set("ca_error", `[Anticipos - Get Anticipos] [getAnticipos] ${err}`);
+
+    //KPI Error
+    const KPI_Error = {
+      KPI_ID: context.userData.variables.KPI_ID,
+      creation_time: moment().format("yyyy-MM-DD HH:mm:ss").toString(),
+      tipo: "RG_RG_Anticipo_Sueldo_Anticipos - Get Anticipos_getAnticipos",
+      detError: err,
+    };
+    user.set("KPI_Error", JSON.stringify(KPI_Error));
+
+    result.gotoRule("RG_Anticipo_Error");
+    result.done();
+  });
+};
+
+const getEmployeeTime = (authorization) => {
+  return rp({
+    uri: `${ENV.baseURL}/http/AnticiposMELI_getEmployeeTime?userId=${userId}`,
+    method: "GET",
+    headers: {
+      Authorization: authorization,
+    },
+    json: true,
+  }).catch((err) => {
+    bmconsole.log(`[Anticipos - Get Anticipos] [getEmployeeTime] [error] ${err}`);
+    user.set("error", `[Anticipos - Get Anticipos] [getEmployeeTime] ${err}`);
+
+    //KPI Error
+    const KPI_Error = {
+      KPI_ID: context.userData.variables.KPI_ID,
+      creation_time: moment().format("yyyy-MM-DD HH:mm:ss").toString(),
+      tipo: "RG_RG_Anticipo_Sueldo_Anticipos - Get Anticipos_getEmployeeTime",
+      detError: err,
+    };
+    user.set("KPI_Error", JSON.stringify(KPI_Error));
+
+    result.gotoRule("RG_Anticipo_Error");
+    result.done();
+  });
+};
+
+const getDeudas = (anticipos) => {
+  const now = moment();
+  let deuda = 0;
+  anticipos.forEach((anticipo) => {
+    const cuotas = _.get(anticipo, "cust_toCuotasDevolucion.cust_cuotaDevolucion");
+    if (cuotas) {
+      cuotas.forEach((cuota) => {
+        let fechaDevolucion = _.get(cuota, "cust_fechaDevolucion");
+        fechaDevolucion = moment(fechaDevolucion);
+        //[2024-09-03] Hugo Puyol: creo que deberiamos filtrar por cuotas pagas tambien
+        let isPago = _.get(cuota, "cust_status") === "Pago";
+        if (fechaDevolucion.isSameOrAfter(now) && !isPago) {
+          deuda += parseInt(_.get(cuota, "cust_monto", "0"));
+          bmconsole.log(`[Anticipos - Get Anticipos] - email: ${email} - getDeudas -  suma deuda: ${deuda}`);
+        }
+      });
+    }
+  });
+  return deuda;
+};
+
+const main = async () => {
+  const token = await authenticate();
+  if (!token) {
+    bmconsole.log(`[Anticipos - Get Anticipos] - email: ${email} - authenticate -  [error] Authenticate error!`);
+    user.set("ca_error", "[Anticipos - Get Anticipos] [authenticate] Authenticate error!");
+    result.text("Authenticate error!");
+    return;
+  }
+  const authorization = `Bearer ${token}`;
+  const anticipos = await getAnticipos(authorization);
+  const { EmployeeTime } = await getEmployeeTime(authorization);
+  const tieneLicenciasActivas = EmployeeTime.EmployeeTime && EmployeeTime.EmployeeTime.length > 0;
+
+  user.set("tieneLicenciasActivas", tieneLicenciasActivas);
+  const anticiposArray = _.get(anticipos, "Messages.cust_anticiposMELI.cust_anticiposMELI", []);
+  const country = context.userData.country;
+  let fechaPagoSolicitud;
+  switch (country) {
+    case "MX":
+      fechaPagoSolicitud = AnticiposUtils.getFechaDePagoDeSolicitudMx();
+      break;
+    case "CL":
+      fechaPagoSolicitud = AnticiposUtils.getFechaDePagoDeSolicitudCl();
+      break;
+    case "UY":
+      fechaPagoSolicitud = AnticiposUtils.getFechaDePagoDeSolicitudUY();
+      break;
+    default:
+      fechaPagoSolicitud = AnticiposUtils.getFechaDePagoDeSolicitud();
+      break;
+  }
+
+  //const fechaPagoSolicitud = context.userData.country === 'MX' ? AnticiposUtils.getFechaDePagoDeSolicitudMx() : context.userData.country === 'CL' ? AnticiposUtils.getFechaDePagoDeSolicitudCl() : AnticiposUtils.getFechaDePagoDeSolicitud();
+  const anticiposPedidos = anticiposArray.filter((anticipo) => {
+    const anticipoDate = _.get(anticipo, "cust_fechaPago");
+    return !anticipoDate || new Date(anticipoDate).getFullYear() === currentYear;
+  });
+
+  const anticiposPedidosMes = anticiposArray.filter((anticipo) => {
+    const anticipoDate = _.get(anticipo, "cust_fechaPago");
+    if (!anticipoDate) return false;
+    const date = moment.utc(anticipoDate).utcOffset(-3);
+    return date.format("YYYYMM") === fechaPagoSolicitud.format("YYYYMM");
+  });
+
+  const montoSolicitado = getDeudas(anticiposArray);
+  bmconsole.log(`[Anticipos - Get Anticipos] - email: ${email} - (total) montoSolicitado: ${montoSolicitado}`);
+  user.set("anticiposPedidos", anticiposPedidos.length);
+  user.set("anticiposPedidosMes", anticiposPedidosMes.length);
+  user.set("fechaPagoSolicitud", fechaPagoSolicitud.format("DD-MM-YYYY"));
+  user.set("montoSolicitado", montoSolicitado);
+
+  //--
+  const currentDate = moment();
+  const aYearAgo = currentDate.subtract(1, "year");
+  let amountRequests = 0;
+  let amountRequestsWithMultipleQuota = 0;
+  for (const anticipo of anticiposArray) {
+    const requestDate = moment(anticipo.cust_fechaSolicitud.split("T")[0], "YYYY-MM-DD");
+    if (requestDate.isAfter(aYearAgo)) {
+      amountRequests += 1;
+      const quota = +anticipo.cust_cantCuotas;
+      if (quota > 1) {
+        amountRequestsWithMultipleQuota += 1;
+      }
+    }
+  }
+  user.set("cumpleLimiteAnticipos", amountRequests < 4);
+  user.set("cumpleLimiteCuotas", amountRequestsWithMultipleQuota < 2);
+  //--
+
+  const compensationArray = _.get(
+    anticipos,
+    "Messages.EmpCompensation.EmpCompensation.empPayCompRecurringNav.EmpPayCompRecurring",
+    [],
+  );
+
+  bmconsole.log(
+    `[Anticipos - Get Anticipos] - email: ${email} compensationArray: ${JSON.stringify(compensationArray)}`,
+  );
+
+  const compensationArrayFiltered = compensationArray.find((compensation) => {
+    const payComponent = _.get(compensation, "payComponent");
+    return payComponent === "9000"; // TODO: See if this is OK
+  });
+
+  if (!compensationArrayFiltered) {
+    user.set("error", "[Anticipos - Get Anticipos] [compensationArrayFiltered] No se encontró el payComponent 9000");
+    user.set("ca_error", "[Anticipos - Get Anticipos] [compensationArrayFiltered] No se encontró el payComponent 9000");
+    result.gotoRule("RG_Anticipo_Error");
+  }
+
+  const salary = _.get(compensationArrayFiltered, "paycompvalue", "0");
+  const currencyCode = _.get(compensationArrayFiltered, "currencyCode", "ARS");
+
+  user.set("anticipos", JSON.stringify(anticiposArray));
+  bmconsole.log(`[Anticipos - Get Anticipos] - email: ${email} anticipos: ${JSON.stringify(anticiposArray)}`);
+  user.set("salary", salary);
+  user.set("currencyCode", currencyCode); //Descomentar
+  //user.set("currencyCode", 'CLP');//Descomentar
+};
+
+main()
+  .catch(async (err) => {
+    bmconsole.log(`[Anticipos - Get Anticipos] [error] ${err.message}`);
+    user.set("error", `[Anticipos - Get Anticipos] ${err.message}`);
+    user.set("ca_error", `[Anticipos - Get Anticipos] ${err.message}`);
+
+    //KPI Error
+    const KPI_Error = {
+      KPI_ID: context.userData.variables.KPI_ID,
+      creation_time: moment().format("yyyy-MM-DD HH:mm:ss").toString(),
+      tipo: traceback_error,
+      detError: err,
+    };
+
+    user.set("KPI_Error", JSON.stringify(KPI_Error));
+
+    const emailBody = utils.prepareErrorBodyEmail(traceback_error, "Fallo la funcion main en el catch");
+    await utils.sendEmailWithGcService(emailsToSend, traceback_error, emailBody);
+    result.gotoRule("RG_Anticipo_Error");
+  })
+  .finally(() => {
+    result.done();
+  });

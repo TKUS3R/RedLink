@@ -1,0 +1,27 @@
+const IS_TEST = user.get('botmakerEnvironment') === 'DEVELOPMENT';
+const benefUtils = require('BeneficiosUtils');
+const utils = require("Utils");
+const moment = require("moment");
+
+const paisUser = user.get("country");
+
+const main = async () => {
+  if (!paisUser) {
+    throw new Error("No se pudo obtener el país del usuario");
+  }
+
+  const currentDate = benefUtils.getTZCurrentDate(paisUser);
+
+  console.log('fechaFormateada', currentDate);
+  user.set("fechasolicitud", currentDate);
+  const fechaMoment = moment(currentDate, "YYYY-MM-DD HH:mm:ss");
+  user.set("diaFechaSol", fechaMoment.date());
+};
+
+main()
+  .catch(async (err) => {
+    bmconsole.error(`[ERROR]: ${err.message}`);
+  })
+  .finally(() => {
+    result.done();
+  });
